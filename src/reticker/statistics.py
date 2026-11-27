@@ -94,6 +94,7 @@ def distribution_comparison(real, generated, times):
     return {
         "score": float(np.mean(components)),
         "normalized_quantile_error": components[0],
+        "normalized_quantile_error_by_target": qerror.mean(axis=0),
         "acf_error": components[1],
         "correlation_error": components[2],
         "real_quantiles": reference,

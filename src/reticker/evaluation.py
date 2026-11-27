@@ -24,6 +24,96 @@ def _mean_summaries(summaries):
     return {key: np.mean([s[key] for s in summaries], axis=0) for key in summaries[0]}
 
 
+def _spread_diagnostics(names, summaries):
+    errors = np.mean([s["normalized_quantile_error_by_target"] for s in summaries], axis=0)
+    total = float(errors.sum())
+    q99_index = list(QUANTILES).index(0.99)
+    targets = {}
+    for j, name in enumerate(names):
+        if not name.endswith("|log_spread"):
+            continue
+        real_q99 = float(np.exp(summaries[0]["real_quantiles"][q99_index, j]) * 1e4)
+        # Convert each seed's log-relative-spread quantile before taking its mean.
+        generated_q99 = float(
+            np.mean([np.exp(s["generated_quantiles"][q99_index, j]) * 1e4 for s in summaries])
+        )
+        targets[name] = {
+            "normalized_quantile_error": float(errors[j]),
+            "quantile_error_share": float(errors[j] / total) if total else 0.0,
+            "real_q99_bps": real_q99,
+            "generated_q99_bps": generated_q99,
+            "q99_ratio": generated_q99 / real_q99,
+        }
+    return {
+        "quantile_error_share": sum(t["quantile_error_share"] for t in targets.values()),
+        "targets": targets,
+    }
+
+
+def _spread_report_lines(metrics):
+    diagnostics = metrics["spread_diagnostics"]
+    lines = [
+        "",
+        "## Spread distribution diagnostics (joint)",
+        "",
+        f"Spreads account for **{diagnostics['quantile_error_share']:.1%}** of the joint "
+        "generator's total normalized quantile error across all target channels.",
+        "",
+        "Quantile errors are divided by the real target's interquartile range "
+        "(75th minus 25th percentile, floored at 1e-8). A nearly constant spread can "
+        "therefore have a large normalized error even for a small absolute deviation. "
+        "Error shares are zero when all quantile errors are zero.",
+        "",
+        "Spread is (ask - bid) / close; 1 basis point (bp) = 0.01%. Quantile errors are "
+        "averaged after per-seed calculation. Generated p99 spreads are converted to bps "
+        "for each seed before averaging.",
+        "",
+        "| Market | Symbol | Quantile error (IQR) ↓ | Share of total quantile error | "
+        "Real p99 (bps) | Generated p99 (bps) | Generated / real p99 |",
+        "|---|---|---:|---:|---:|---:|---:|",
+    ]
+    for name, target in diagnostics["targets"].items():
+        market, symbol, _ = name.split("|")
+        lines.append(
+            f"| {market} | {symbol} | {target['normalized_quantile_error']:.4g} | "
+            f"{target['quantile_error_share']:.1%} | {target['real_q99_bps']:.4g} | "
+            f"{target['generated_q99_bps']:.4g} | {target['q99_ratio']:.4g} |"
+        )
+    lines += [
+        "",
+        "## Spread interval coverage",
+        "",
+        "Coverage is the fraction of observed spreads inside the 5th–95th percentile "
+        "interval, compared with its nominal 90% coverage.",
+        "",
+        "### Model quantile intervals (before residual sampling)",
+        "",
+        "Coverage is pooled across symbols within each market.",
+        "",
+        "| Market | Observed coverage | Nominal coverage |",
+        "|---|---:|---:|",
+    ]
+    for name, coverage in metrics["quantile_90_percent_coverage"].items():
+        market, target = name.split(":")
+        if target == "log_spread":
+            lines.append(f"| {market} | {coverage:.3%} | 90% |")
+    lines += [
+        "",
+        "### Joint generator ensemble intervals",
+        "",
+        f"Ensemble interval samples: {metrics['ensemble_interval_samples']}. "
+        "These are Monte Carlo interval estimates; coverage is noisy with few seeds.",
+        "",
+        "| Market | Symbol | Observed coverage | Nominal coverage |",
+        "|---|---|---:|---:|",
+    ]
+    for name in diagnostics["targets"]:
+        market, symbol, _ = name.split("|")
+        coverage = metrics["ensemble_90_percent_coverage"][name]
+        lines.append(f"| {market} | {symbol} | {coverage:.3%} | 90% |")
+    return lines
+
+
 def _episodes(real, synthetic, names, times):
     result = {}
     for j, name in enumerate(names):
@@ -186,6 +276,8 @@ def evaluate(dataset, bundle, output_dir, config=None):
             elif method == "joint":
                 ensemble.append(values)
         metrics["methods"][method] = {**_mean_summaries(summaries), "seeds": seed_metrics}
+        if method == "joint":
+            metrics["spread_diagnostics"] = _spread_diagnostics(names, summaries)
     quantile_prediction = predict(bundle, test)
     coverage = {}
     for market in dataset.selection.markets:
@@ -229,6 +321,7 @@ def evaluate(dataset, bundle, output_dir, config=None):
         lines.append(
             f"| {method} | {summary['score']:.4g} | {summary['normalized_quantile_error']:.4g} | {summary['acf_error']:.4g} | {summary['correlation_error']:.4g} |"
         )
+    lines += _spread_report_lines(metrics)
     lines += ["", "![Diagnostics](diagnostics.png)", "", "## Interpretation", ""]
     lines += [f"- {message}" for message in metrics["limitations"]]
     lines += [

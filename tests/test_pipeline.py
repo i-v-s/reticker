@@ -277,7 +277,26 @@ def test_evaluation_reports_and_intervals(fitted, tmp_path):
     assert (report.path / "diagnostics.png").stat().st_size > 1000
     stored = json.loads((report.path / "report.json").read_text())
     assert len(stored["methods"]["joint"]["seeds"]) == 3
-    assert "preliminary" in (report.path / "report.md").read_text()
+    for summary in stored["methods"].values():
+        errors = summary["normalized_quantile_error_by_target"]
+        assert len(errors) == len(stored["target_names"])
+        assert np.mean(errors) == pytest.approx(summary["normalized_quantile_error"])
+    spreads = stored["spread_diagnostics"]
+    assert set(spreads["targets"]) == {
+        name for name in stored["target_names"] if name.endswith("|log_spread")
+    }
+    assert sum(t["quantile_error_share"] for t in spreads["targets"].values()) == pytest.approx(
+        spreads["quantile_error_share"]
+    )
+    text = (report.path / "report.md").read_text()
+    assert "preliminary" in text
+    assert "## Spread distribution diagnostics (joint)" in text
+    assert "## Spread interval coverage" in text
+    assert "Ensemble interval samples: 3" in text
+    for name in spreads["targets"]:
+        market, symbol, _ = name.split("|")
+        coverage = stored["ensemble_90_percent_coverage"][name]
+        assert f"| {market} | {symbol} | {coverage:.3%} | 90% |" in text
 
 
 def test_tampered_dataset_and_leaking_bank_are_rejected(fitted, tmp_path):
