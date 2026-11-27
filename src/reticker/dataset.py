@@ -179,6 +179,14 @@ def candle_features(candles, selection, metadata, start, end):
     return features.sort_values(["time", "category", "symbol"]).reset_index(drop=True), stats
 
 
+def spread_ticks(bid, ask, tick_size):
+    """Measure spread on the price grid, rounding each quote before subtracting."""
+    tick = np.asarray(tick_size, dtype=float)
+    bid_ticks = np.rint(np.asarray(bid, dtype=float) / tick)
+    ask_ticks = np.rint(np.asarray(ask, dtype=float) / tick)
+    return ask_ticks - bid_ticks
+
+
 def targets(frame):
     mid = (frame.bid1_price + frame.ask1_price) / 2
     output = pd.DataFrame(index=frame.index)

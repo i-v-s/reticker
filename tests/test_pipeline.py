@@ -8,12 +8,18 @@ import pytest
 
 from reticker import (
     EvaluationConfig,
+    FrameSource,
     GenerationConfig,
     ModelBundle,
+    PreparationConfig,
     PreparedDataset,
     RetickerError,
+    Selection,
+    TrainingConfig,
     evaluate,
     generate,
+    prepare,
+    train,
     write_generation,
 )
 from reticker.cli import main
@@ -296,7 +302,49 @@ def test_evaluation_reports_and_intervals(fitted, tmp_path):
     for name in spreads["targets"]:
         market, symbol, _ = name.split("|")
         coverage = stored["ensemble_90_percent_coverage"][name]
-        assert f"| {market} | {symbol} | {coverage:.3%} | 90% |" in text
+        model_coverage = spreads["targets"][name]["model_interval_coverage"]
+        assert f"| {market} | {symbol} | {model_coverage:.3%} | {coverage:.3%} |" in text
+
+
+def test_spread_intervals_use_the_tick_grid_with_float32_quotes(market_data, tmp_path):
+    source, _, metadata, start = market_data
+    selection = Selection(("AAAUSDT",), ("spot",))
+    end = start + pd.Timedelta(minutes=520)
+    candles = source.candles(selection, start - pd.Timedelta(minutes=1441), end)
+    tickers = source.tickers(selection, start, end)
+    bid_ticks = np.rint(tickers.bid1_price / 0.01)
+    wide = tickers.time == end - pd.Timedelta(seconds=58)
+    assert wide.sum() == 1
+    tickers["bid1_price"] = (bid_ticks * 0.01).astype(np.float32)
+    tickers["ask1_price"] = ((bid_ticks + np.where(wide, 2, 1)) * 0.01).astype(np.float32)
+    dataset = prepare(
+        FrameSource(candles, tickers),
+        PreparationConfig(selection, str(start), str(end)),
+        tmp_path / "dataset",
+        metadata,
+    )
+    bundle = train(
+        dataset.path,
+        tmp_path / "model",
+        TrainingConfig(iterations=5, depth=3, threads=2, block_lengths=(1,), tuning_seeds=(0,)),
+    )
+    name = "spot|AAAUSDT|log_spread"
+    assert bundle.manifest["format_version"] == 2
+    assert bundle.spread_target == "log_ticks"
+    # Every calibration width is one tick. Storage precision must produce no spread residual.
+    np.testing.assert_array_equal(bundle.bank.residuals[:, bundle.bank.target_names.index(name)], 0)
+
+    report = evaluate(dataset.path, bundle.path, tmp_path / "report", EvaluationConfig((0, 1, 2)))
+    minutes = report.metrics["test"]["minutes"]
+    stats = report.metrics["spread_diagnostics"]["targets"][name]
+    # The one two-tick observation misses all one-tick forecasts. All other minutes are hits.
+    expected_coverage = (minutes - 1) / minutes
+    assert report.metrics["ensemble_90_percent_coverage"][name] == pytest.approx(expected_coverage)
+    assert stats["model_interval_coverage"] == pytest.approx(expected_coverage)
+    assert stats["real_multi_tick_rate"] == pytest.approx(1 / minutes)
+    assert stats["generated_multi_tick_rate"] == 0
+    assert stats["real_multi_tick_count"] == 1
+    assert stats["covered_multi_tick_count"] == 0
 
 
 def test_tampered_dataset_and_leaking_bank_are_rejected(fitted, tmp_path):

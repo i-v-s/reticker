@@ -17,7 +17,15 @@ from .statistics import context_matrix, panel_matrix
 
 
 def reconstruct(frame):
-    frame = frame.copy()
+    price_and_size = (
+        "bid1_price",
+        "ask1_price",
+        "bid1_size",
+        "ask1_size",
+        "mark_price",
+        "index_price",
+    )
+    frame = frame.astype({name: np.float64 for name in price_and_size if name in frame})
     corrections = np.zeros(len(frame), dtype=bool)
     for market in sorted(frame.category.unique()):
         mask = frame.category == market
@@ -106,7 +114,7 @@ class Simulation:
                 noise[i] = bank.residuals[choices, columns]
             self.last_time = second
         generated = medians + scales * noise
-        working = frame.copy()
+        working = frame.drop(columns=[name for name in frame if name.startswith("y_")])
         for j, name in enumerate(names):
             market, symbol, target = name.split("|")
             mask = (working.category == market) & (working.symbol == symbol)

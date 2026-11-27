@@ -12,7 +12,7 @@ import pandas as pd
 from catboost import CatBoostRegressor
 
 from .config import RetickerError, Selection, TrainingConfig, new_directory, utc
-from .dataset import TARGETS, PreparedDataset
+from .dataset import TARGETS, PreparedDataset, spread_ticks
 from .io import digest, json_safe, read_json, write_json
 from .metadata import MetadataCatalog
 from .statistics import context_matrix, distribution_comparison, panel_matrix
@@ -91,12 +91,20 @@ class ModelBundle:
     def metadata(self):
         return MetadataCatalog(self.manifest["metadata"])
 
+    @property
+    def spread_target(self):
+        return self.manifest.get("spread_target", "log_relative")
+
     @classmethod
     def load(cls, path):
         path = Path(path)
         manifest = read_json(path / "manifest.json")
+        model_format = (
+            manifest.get("format_version"),
+            manifest.get("spread_target", "log_relative"),
+        )
         if (
-            manifest.get("format_version") != 1
+            model_format not in ((1, "log_relative"), (2, "log_ticks"))
             or manifest.get("status") != "complete"
             or manifest.get("decoder") != "tick_width_mid_v1"
         ):
@@ -110,6 +118,29 @@ class ModelBundle:
         return cls(path, manifest, models, ResidualBank.load(path / "residuals.npz"))
 
 
+def _log_spread_ticks(frame):
+    widths = spread_ticks(frame.bid1_price, frame.ask1_price, frame.tick_size)
+    invalid = ~np.isfinite(widths) | (widths < 1)
+    if invalid.any():
+        row = frame.iloc[np.flatnonzero(invalid)[0]]
+        raise RetickerError(
+            f"Bid and ask must span at least one tick for {row.category}:{row.symbol} "
+            f"at {row.time}; check historical tick_size metadata and quote precision"
+        )
+    return np.log(widths)
+
+
+def _log_relative_tick(frame):
+    return np.log(frame.tick_size.to_numpy(dtype=float) / frame.close.to_numpy(dtype=float))
+
+
+def model_spread_labels(bundle, frame):
+    """Express the model's observed spread target on the log-relative scale."""
+    if bundle.spread_target == "log_ticks":
+        return _log_spread_ticks(frame) + _log_relative_tick(frame)
+    return frame.y_log_spread.to_numpy()
+
+
 def predict(bundle, frame):
     output = frame.copy()
     crossings = 0
@@ -117,16 +148,19 @@ def predict(bundle, frame):
         mask = output.category == market
         if not mask.any():
             continue
-        x = output.loc[mask, ["symbol", *bundle.manifest["features"]]]
+        part = frame.loc[mask]
+        x = part[["symbol", *bundle.manifest["features"]]]
         for target in TARGETS[market]:
             key = f"{market}:{target}"
             raw = np.asarray(bundle.models[key].predict(x))
             crossings += int((np.diff(raw, axis=1) < 0).any(axis=1).sum())
             ordered = np.sort(raw, axis=1)
-            output.loc[mask, "p_" + target] = ordered[:, 1]
             output.loc[mask, "s_" + target] = np.maximum(
                 ordered[:, 2] - ordered[:, 0], bundle.manifest["scale_floors"][key]
             )
+            if target == "log_spread" and bundle.spread_target == "log_ticks":
+                ordered += _log_relative_tick(part)[:, None]
+            output.loc[mask, "p_" + target] = ordered[:, 1]
             output.loc[mask, "q05_" + target] = ordered[:, 0]
             output.loc[mask, "q95_" + target] = ordered[:, 2]
     output.attrs["quantile_crossings"] = crossings
@@ -135,6 +169,7 @@ def predict(bundle, frame):
 
 def make_bank(bundle, frame, train_contexts=None):
     predicted = predict(bundle, frame)
+    predicted["y_log_spread"] = model_spread_labels(bundle, frame)
     for market in bundle.selection.markets:
         mask = predicted.category == market
         for target in TARGETS[market]:
@@ -163,7 +198,7 @@ def train(dataset, output_dir, config=None):
     path = new_directory(output_dir)
     train_frame, validation = dataset.frame("train"), dataset.frame("validation")
     manifest = {
-        "format_version": 1,
+        "format_version": 2,
         "status": "training",
         "selection": asdict(dataset.selection),
         "features": dataset.manifest["features"],
@@ -174,6 +209,7 @@ def train(dataset, output_dir, config=None):
         "training": asdict(config),
         "quantiles": [0.05, 0.5, 0.95],
         "decoder": "tick_width_mid_v1",
+        "spread_target": "log_ticks",
         "scale_floors": {},
         "feature_ranges": {},
         "models": {},
@@ -192,8 +228,16 @@ def train(dataset, output_dir, config=None):
         features = ["symbol", *manifest["features"]]
         for target in TARGETS[market]:
             key = f"{market}:{target}"
+            is_spread = target == "log_spread"
+            train_labels = _log_spread_ticks(a) if is_spread else a["y_" + target]
+            validation_labels = _log_spread_ticks(b) if is_spread else b["y_" + target]
+            loss = "MultiQuantile:alpha=0.05,0.5,0.95"
+            if is_spread:
+                # The quantile loss's default dead zone moves even an exact one-tick prediction.
+                loss += ";delta=0"
             model = CatBoostRegressor(
-                loss_function="MultiQuantile:alpha=0.05,0.5,0.95",
+                loss_function=loss,
+                allow_const_label=is_spread,
                 iterations=config.iterations,
                 depth=config.depth,
                 learning_rate=config.learning_rate,
@@ -205,19 +249,19 @@ def train(dataset, output_dir, config=None):
             )
             model.fit(
                 a[features],
-                a["y_" + target],
+                train_labels,
                 cat_features=["symbol"],
-                eval_set=(b[features], b["y_" + target]),
+                eval_set=(b[features], validation_labels),
                 early_stopping_rounds=50,
             )
             filename = f"{market}_{target}.cbm"
             model.save_model(str(path / filename))
             bundle.models[key] = model
             manifest["models"][key] = filename
-            values = a["y_" + target].to_numpy()
-            manifest["scale_floors"][key] = max(
-                1e-8, float(np.subtract(*np.quantile(values, [0.75, 0.25]))) * 1e-3
-            )
+            # A collapsed spread interval still has a discrete jump from one to two ticks.
+            min_scale = np.log(2.0) if is_spread else 1e-8
+            q25, q75 = np.quantile(train_labels, [0.25, 0.75])
+            manifest["scale_floors"][key] = max(float(min_scale), float(q75 - q25) * 1e-3)
         for symbol, part in a.groupby("symbol"):
             manifest["feature_ranges"][f"{market}:{symbol}"] = {
                 name: [float(part[name].min()), float(part[name].max())]
@@ -267,6 +311,8 @@ def train(dataset, output_dir, config=None):
             "training",
             "block_length",
             "decoder",
+            "format_version",
+            "spread_target",
         )
     }
     manifest["model_id"] = hashlib.sha256(

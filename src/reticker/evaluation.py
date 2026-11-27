@@ -7,10 +7,10 @@ import numpy as np
 import pandas as pd
 
 from .config import EvaluationConfig, RetickerError, new_directory, utc
-from .dataset import TARGETS, PreparedDataset
+from .dataset import TARGETS, PreparedDataset, spread_ticks
 from .generation import Simulation
 from .io import write_json
-from .model import ModelBundle, predict
+from .model import ModelBundle, model_spread_labels, predict
 from .statistics import LAGS, QUANTILES, distribution_comparison, panel_matrix, run_lengths
 
 
@@ -24,18 +24,15 @@ def _mean_summaries(summaries):
     return {key: np.mean([s[key] for s in summaries], axis=0) for key in summaries[0]}
 
 
-def _spread_diagnostics(names, summaries):
-    errors = np.mean([s["normalized_quantile_error_by_target"] for s in summaries], axis=0)
+def _spread_diagnostics(names, errors, real, ensemble):
     total = float(errors.sum())
-    q99_index = list(QUANTILES).index(0.99)
     targets = {}
     for j, name in enumerate(names):
         if not name.endswith("|log_spread"):
             continue
-        real_q99 = float(np.exp(summaries[0]["real_quantiles"][q99_index, j]) * 1e4)
-        # Convert each seed's log-relative-spread quantile before taking its mean.
+        real_q99 = float(np.quantile(np.exp(real[:, j]) * 1e4, 0.99))
         generated_q99 = float(
-            np.mean([np.exp(s["generated_quantiles"][q99_index, j]) * 1e4 for s in summaries])
+            np.mean([np.quantile(np.exp(values[:, j]) * 1e4, 0.99) for values in ensemble])
         )
         targets[name] = {
             "normalized_quantile_error": float(errors[j]),
@@ -48,6 +45,11 @@ def _spread_diagnostics(names, summaries):
         "quantile_error_share": sum(t["quantile_error_share"] for t in targets.values()),
         "targets": targets,
     }
+
+
+def _interval_hits(observed, samples):
+    low, high = np.quantile(samples, [0.05, 0.95], axis=0)
+    return (observed >= low) & (observed <= high)
 
 
 def _spread_report_lines(metrics):
@@ -65,8 +67,8 @@ def _spread_report_lines(metrics):
         "Error shares are zero when all quantile errors are zero.",
         "",
         "Spread is (ask - bid) / close; 1 basis point (bp) = 0.01%. Quantile errors are "
-        "averaged after per-seed calculation. Generated p99 spreads are converted to bps "
-        "for each seed before averaging.",
+        "averaged after per-seed calculation. For p99, spreads are converted to bps before "
+        "computing the percentile. Generated p99s are then averaged across seeds.",
         "",
         "| Market | Symbol | Quantile error (IQR) ↓ | Share of total quantile error | "
         "Real p99 (bps) | Generated p99 (bps) | Generated / real p99 |",
@@ -83,8 +85,7 @@ def _spread_report_lines(metrics):
         "",
         "## Spread interval coverage",
         "",
-        "Coverage is the fraction of observed spreads inside the 5th–95th percentile "
-        "interval, compared with its nominal 90% coverage.",
+        "Coverage counts observed spreads inside the inclusive 5th–95th percentile interval.",
         "",
         "### Model quantile intervals (before residual sampling)",
         "",
@@ -104,13 +105,22 @@ def _spread_report_lines(metrics):
         f"Ensemble interval samples: {metrics['ensemble_interval_samples']}. "
         "These are Monte Carlo interval estimates; coverage is noisy with few seeds.",
         "",
-        "| Market | Symbol | Observed coverage | Nominal coverage |",
-        "|---|---|---:|---:|",
+        "Each quote is rounded to the price grid before measuring width in ticks. "
+        "Wide spread rates count widths above one tick. Wide hits count observed wide minutes "
+        "inside the ensemble interval.",
+        "",
+        "| Market | Symbol | CatBoost coverage | Ensemble coverage (ticks) | "
+        "Real >1 tick | Generated >1 tick | Wide hits / observed |",
+        "|---|---|---:|---:|---:|---:|---:|",
     ]
-    for name in diagnostics["targets"]:
+    for name, target in diagnostics["targets"].items():
         market, symbol, _ = name.split("|")
         coverage = metrics["ensemble_90_percent_coverage"][name]
-        lines.append(f"| {market} | {symbol} | {coverage:.3%} | 90% |")
+        lines.append(
+            f"| {market} | {symbol} | {target['model_interval_coverage']:.3%} | {coverage:.3%} | "
+            f"{target['real_multi_tick_rate']:.3%} | {target['generated_multi_tick_rate']:.3%} | "
+            f"{target['covered_multi_tick_count']} / {target['real_multi_tick_count']} |"
+        )
     return lines
 
 
@@ -234,12 +244,24 @@ def evaluate(dataset, bundle, output_dir, config=None):
     if not np.all((bundle.bank.times >= lower) & (bundle.bank.times < upper)):
         raise RetickerError("Residual bank contains observations outside the calibration split")
     test = dataset.frame("test")
+    spread_labels = model_spread_labels(bundle, test)
     times, names, real = panel_matrix(test, dataset.selection)
+    spread_names = [name for name in names if name.endswith("|log_spread")]
+    keys = ["time", "category", "symbol"]
+    quote_index = pd.MultiIndex.from_product(
+        [times, dataset.selection.markets, dataset.selection.symbols], names=keys
+    )
+    observed = test.set_index(keys).reindex(quote_index)
+    tick = observed.tick_size.to_numpy()
+    real_ticks = spread_ticks(observed.bid1_price, observed.ask1_price, tick).reshape(
+        len(times), len(spread_names)
+    )
     path = new_directory(output_dir)
     metrics = {
-        "format_version": 1,
+        "format_version": 2,
         "assessment": dataset.manifest["assessment"],
         "model_id": bundle.manifest["model_id"],
+        "model_spread_target": bundle.spread_target,
         "config": asdict(config),
         "dataset_sha256": dataset.manifest["data_sha256"],
         "test": dataset.manifest["splits"]["test"],
@@ -251,7 +273,7 @@ def evaluate(dataset, bundle, output_dir, config=None):
         "methods": {},
         "score_definition": "Mean of IQR-normalized quantile error, absolute ACF error, and off-diagonal correlation error",
     }
-    ensemble = []
+    ensemble, ensemble_ticks = [], []
     for method in ("median", "independent", "joint"):
         summaries, seed_metrics = [], []
         seeds = (config.seeds[0],) if method == "median" else config.seeds
@@ -275,10 +297,17 @@ def evaluate(dataset, bundle, output_dir, config=None):
                 metrics["point_errors"] = _point_errors(test, synthetic)
             elif method == "joint":
                 ensemble.append(values)
+                quotes = synthetic.set_index(keys).reindex(quote_index)
+                widths = spread_ticks(quotes.bid1_price, quotes.ask1_price, tick)
+                ensemble_ticks.append(widths.reshape(real_ticks.shape))
         metrics["methods"][method] = {**_mean_summaries(summaries), "seeds": seed_metrics}
-        if method == "joint":
-            metrics["spread_diagnostics"] = _spread_diagnostics(names, summaries)
+
+    metrics["spread_diagnostics"] = _spread_diagnostics(
+        names, metrics["methods"]["joint"]["normalized_quantile_error_by_target"], real, ensemble
+    )
+    spread_targets = metrics["spread_diagnostics"]["targets"]
     quantile_prediction = predict(bundle, test)
+    quantile_prediction["y_log_spread"] = spread_labels
     coverage = {}
     for market in dataset.selection.markets:
         part = quantile_prediction.loc[quantile_prediction.category == market]
@@ -287,11 +316,26 @@ def evaluate(dataset, bundle, output_dir, config=None):
                 part["y_" + target] <= part["q95_" + target]
             )
             coverage[f"{market}:{target}"] = float(covered.mean())
-    ensemble_low, ensemble_high = np.quantile(np.stack(ensemble), [0.05, 0.95], axis=0)
+            if target == "log_spread":
+                for symbol, symbol_coverage in covered.groupby(part.symbol).mean().items():
+                    spread_targets[f"{market}|{symbol}|log_spread"]["model_interval_coverage"] = (
+                        float(symbol_coverage)
+                    )
     metrics["quantile_90_percent_coverage"] = coverage
     metrics["ensemble_90_percent_coverage"] = dict(
-        zip(names, np.mean((real >= ensemble_low) & (real <= ensemble_high), axis=0))
+        zip(names, _interval_hits(real, np.stack(ensemble)).mean(axis=0))
     )
+    ensemble_ticks = np.stack(ensemble_ticks)
+    spread_hits = _interval_hits(real_ticks, ensemble_ticks)
+    metrics["ensemble_90_percent_coverage"].update(zip(spread_names, spread_hits.mean(axis=0)))
+    real_wide = real_ticks > 1
+    for j, name in enumerate(spread_names):
+        spread_targets[name].update(
+            real_multi_tick_rate=float(real_wide[:, j].mean()),
+            generated_multi_tick_rate=float((ensemble_ticks[:, :, j] > 1).mean()),
+            real_multi_tick_count=int(np.count_nonzero(real_wide[:, j])),
+            covered_multi_tick_count=int(np.count_nonzero(real_wide[:, j] & spread_hits[:, j])),
+        )
     metrics["ensemble_interval_samples"] = len(ensemble)
     metrics["limitations"] = [
         "Labels approximate a candle boundary using the nearest snapshot within the configured tolerance.",
